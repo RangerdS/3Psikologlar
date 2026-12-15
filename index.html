@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Arka Plan Müziği ve Tepki Süresi | Deneyin</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font-family: Arial, Helvetica, sans-serif;
+    touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  #cv { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #screen {
+    position: fixed; inset: 0; z-index: 20; background: #000;
+    display: flex; align-items: center; justify-content: center;
+    padding: 28px; box-sizing: border-box; cursor: pointer;
+  }
+  #screen .box { max-width: 640px; text-align: center; font-size: clamp(17px, 4.6vw, 24px); line-height: 1.45; }
+  #screen .msg { white-space: pre-line; }
+  #screen .tap { margin-top: 30px; font-size: 0.78em; color: #9a9a9a; animation: pulse 1.6s ease-in-out infinite; }
+  #screen .summary { margin: 22px auto 0; font-size: 0.78em; color: #d0d0d0; text-align: left; display: inline-block; line-height: 1.6; }
+  #screen .summary b { color: #fff; }
+  #screen .btn { margin-top: 26px; background: #a51d22; color: #fff; border: 0; border-radius: 10px; padding: 12px 26px; font-size: 0.85em; font-family: inherit; }
+  .hidden { display: none !important; }
+  .pill {
+    position: fixed; z-index: 10; top: max(10px, env(safe-area-inset-top));
+    background: rgba(0,0,0,.62); color: #fff; border-radius: 18px; padding: 7px 12px;
+    font-size: 14px; pointer-events: none;
+  }
+  #label { left: 10px; }
+  #hint { left: 50%; transform: translateX(-50%); top: max(14px, calc(env(safe-area-inset-top) + 4px)); font-size: 16px; white-space: nowrap; }
+  #mute {
+    position: fixed; z-index: 30; top: max(8px, env(safe-area-inset-top)); right: 10px;
+    background: rgba(60,60,60,.75); color: #fff; border: 0; border-radius: 18px;
+    padding: 6px 11px; font-size: 18px; line-height: 1;
+  }
+  @keyframes pulse { 50% { opacity: .35; } }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="label" class="pill hidden"></div>
+<div id="hint" class="pill hidden"></div>
+<button id="mute" class="hidden" aria-label="Müziği aç/kapat">🔊</button>
+<div id="screen"><div class="box"><div class="msg"></div><div class="extra"></div><div class="tap"></div></div></div>
+<audio id="music" src="muzik.mp3" loop preload="auto"></audio>
+
+<script>
+"use strict";
+/* ---------------------------------------------------------------
+   Values taken from the PsychoPy experiment (3psikologlar.psyexp).
+   Vertical positions are in PsychoPy "norm" units (-1 bottom, +1 top),
+   so the game's timing is the same on any screen.
+---------------------------------------------------------------- */
+const LANES = 4;
+const TILE_SPEED = 0.70;      // norm units per second
+const TILE_INTERVAL = 1.5;    // seconds between new tiles
+const SPAWN_Y = 0.7;
+const HIT_POS = -0.68;        // red line
+const HIT_TOL = 0.16;         // hit window around the red line
+const MISS_POS = -0.78;       // a tile below this ends the game
+
+const TEXT = {
+  welcome: "Deneyimize Hoş Geldiniz.\n\nÖnce bir deneme oyunu oynayalım. Siyah karolar aşağıdaki kırmızı çizgiye geldiğinde, karonun bulunduğu sütuna dokunun.\n\n(Bilgisayarda D, F, J, K tuşlarını da kullanabilirsiniz.)",
+  main: "Şimdi asıl oyuna geçiyoruz.",
+  end: "Test tamamlandı. Teşekkürler!"
+};
+
+/* ---------- canvas ---------- */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+const ny = y => (1 - y) / 2 * H;   // norm y -> pixels
+
+/* ---------- input ---------- */
+let onTap = null, onKey = null;
+cv.addEventListener("pointerdown", e => { e.preventDefault(); if (onTap) onTap(e.clientX, e.clientY); });
+window.addEventListener("keydown", e => { if (onKey) onKey(e.key.toLowerCase(), e); });
+document.addEventListener("touchmove", e => e.preventDefault(), { passive: false });
+document.addEventListener("gesturestart", e => e.preventDefault());
+
+const labelEl = document.getElementById("label");
+const hintEl = document.getElementById("hint");
+function setLabel(t) { labelEl.textContent = t || ""; labelEl.classList.toggle("hidden", !t); }
+function setHint(t) { if (hintEl.textContent !== (t || "")) hintEl.textContent = t || ""; hintEl.classList.toggle("hidden", !t); }
+
+/* ---------- music ---------- */
+const music = document.getElementById("music");
+const muteBtn = document.getElementById("mute");
+let musicStarted = false;
+music.addEventListener("error", () => muteBtn.classList.add("hidden"));
+function startMusic() {
+  if (musicStarted) return;
+  const p = music.play();
+  if (p && p.then) p.then(() => { musicStarted = true; muteBtn.classList.remove("hidden"); }).catch(() => {});
+}
+muteBtn.addEventListener("click", e => {
+  e.stopPropagation();
+  music.muted = !music.muted;
+  muteBtn.textContent = music.muted ? "🔇" : "🔊";
+});
+muteBtn.addEventListener("pointerdown", e => e.stopPropagation());
+document.addEventListener("visibilitychange", () => {
+  if (!musicStarted) return;
+  if (document.hidden) music.pause(); else music.play().catch(() => {});
+});
+
+let wakeLock = null;
+function keepAwakeAndFullscreen() {
+  try { if (navigator.wakeLock && !wakeLock) navigator.wakeLock.request("screen").then(l => { wakeLock = l; l.addEventListener("release", () => wakeLock = null); }).catch(() => {}); } catch (_) {}
+  try {
+    const el = document.documentElement;
+    if (!document.fullscreenElement && el.requestFullscreen && matchMedia("(pointer: coarse)").matches) {
+      el.requestFullscreen({ navigationUI: "hide" }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+/* ---------- text screens ---------- */
+const screenEl = document.getElementById("screen");
+const msgEl = screenEl.querySelector(".msg");
+const extraEl = screenEl.querySelector(".extra");
+const tapEl = screenEl.querySelector(".tap");
+const isTouch = matchMedia("(pointer: coarse)").matches;
+const CONTINUE = isTouch ? "Başlamak için ekrana dokunun" : "Başlamak için tıklayın veya SPACE tuşuna basın";
+
+function showScreen(text, { onGo = null, tapText = CONTINUE } = {}) {
+  setLabel(""); setHint("");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  msgEl.textContent = text; extraEl.innerHTML = ""; tapEl.textContent = tapText;
+  screenEl.classList.remove("hidden");
+  const shownAt = performance.now();
+  return new Promise(resolve => {
+    const go = () => {
+      if (performance.now() - shownAt < 600) return;   // avoid accidental double taps
+      if (onGo) onGo();
+      screenEl.onclick = null; onKey = null;
+      screenEl.classList.add("hidden");
+      resolve();
+    };
+    // "click" (not pointerdown) so phones allow music to start here
+    screenEl.onclick = e => { e.preventDefault(); go(); };
+    onKey = k => { if (k === " " || k === "enter") go(); };
+  });
+}
+
+/* ---------- piano-tiles game ---------- */
+function laneGeom() {
+  const L = Math.min(W * 0.92, H * 0.62);
+  const lw = L / LANES;
+  return { L, lw, left: W / 2 - L / 2, cx: W / 2 };
+}
+
+function runGame(label) {
+  setLabel(label); setHint("");
+  return new Promise(resolve => {
+    const s = { tiles: [], score: 0, correct: 0, wrong: 0, missed: 0, over: false, overAt: 0,
+                lastUpdate: 0, lastTile: 0, flash: [-9, -9, -9, -9] };
+    const presses = [];
+    let t0 = null;
+    onTap = x => {
+      const g = laneGeom();
+      const i = Math.floor((x - g.left) / g.lw);
+      if (i >= 0 && i < LANES) presses.push(i);
+    };
+    onKey = (k, e) => {
+      const i = "dfjk".indexOf(k);
+      if (k.length === 1 && i >= 0 && !e.repeat) presses.push(i);
+    };
+
+    function frame(now) {
+      if (t0 === null) t0 = now;
+      const t = (now - t0) / 1000;
+      if (!s.over) {
+        // responses
+        while (presses.length) {
+          const i = presses.shift();
+          s.flash[i] = t;
+          const hit = s.tiles.find(tile => tile.lane === i && Math.abs(tile.y - HIT_POS) <= HIT_TOL);
+          if (hit) { s.score += 5; s.correct += 1; s.tiles.splice(s.tiles.indexOf(hit), 1); }
+          else { s.wrong += 1; }   // pressed where there was no tile: counts as wrong, game continues
+        }
+        // timing
+        let dt = t - s.lastUpdate; s.lastUpdate = t;
+        if (dt < 0 || dt > 0.1) dt = 0;
+        // new black tile
+        if (t - s.lastTile >= TILE_INTERVAL) {
+          s.tiles.push({ lane: Math.floor(Math.random() * LANES), y: SPAWN_Y });
+          s.lastTile = t;
+        }
+        // move tiles; a tile passing the red line ends the game
+        for (const tile of s.tiles) {
+          tile.y -= TILE_SPEED * dt;
+          if (tile.y < MISS_POS) { s.missed += 1; s.over = true; s.overAt = t; tile.missed = true; break; }
+        }
+      } else {
+        presses.length = 0;
+      }
+      drawGame(s, t);
+      if (s.over && t - s.overAt > 0.9) {
+        onTap = null; onKey = null;
+        resolve({ score: s.score, correct: s.correct, wrong: s.wrong, missed: s.missed, duration: s.overAt });
+        return;
+      }
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  });
+}
+
+function drawGame(s, t) {
+  const g = laneGeom();
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  // white lanes
+  for (let i = 0; i < LANES; i++) {
+    const x = g.left + i * g.lw;
+    ctx.fillStyle = (t - s.flash[i] < 0.12) ? "#d6d6d6" : "#fff";
+    ctx.fillRect(x, 0, g.lw, H);
+    ctx.strokeStyle = "#000"; ctx.lineWidth = 2;
+    ctx.strokeRect(x, -2, g.lw, H + 4);
+  }
+  // black tiles
+  const tw = g.lw * 0.9, th = H * 0.10;
+  for (const tile of s.tiles) {
+    const cx = g.left + (tile.lane + 0.5) * g.lw;
+    ctx.fillStyle = tile.missed ? "#c62828" : "#000";
+    ctx.fillRect(cx - tw / 2, ny(tile.y) - th / 2, tw, th);
+  }
+  // red line
+  const half = g.L * 0.5125;
+  ctx.strokeStyle = "#ff0000"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(g.cx - half, ny(HIT_POS)); ctx.lineTo(g.cx + half, ny(HIT_POS)); ctx.stroke();
+}
+
+/* ---------- flow (same order as the PsychoPy Flow) ---------- */
+async function main() {
+  await showScreen(TEXT.welcome, { onGo: () => { startMusic(); keepAwakeAndFullscreen(); } });
+  const practice = await runGame("Deneme turu");
+  await showScreen(TEXT.main, { onGo: () => { startMusic(); keepAwakeAndFullscreen(); } });
+  const game = await runGame("Asıl oyun");
+  showEnd({ practice, game });
+}
+
+function showEnd(r) {
+  setLabel(""); setHint("");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  msgEl.textContent = TEXT.end;
+  extraEl.innerHTML =
+    '<div class="summary">' +
+    'Deneme oyunu skoru: <b>' + r.practice.score + '</b><br>' +
+    'Asıl oyun skoru: <b>' + r.game.score + '</b><br>' +
+    'Doğru: <b>' + r.game.correct + '</b> · Yanlış: <b>' + r.game.wrong + '</b><br>' +
+    'Oyun süresi: <b>' + r.game.duration.toFixed(1) + ' sn</b>' +
+    '</div><br><button class="btn" id="again">Tekrar oyna</button>';
+  tapEl.textContent = "";
+  screenEl.classList.remove("hidden");
+  screenEl.onclick = null; onKey = null;
+  document.getElementById("again").onclick = e => { e.stopPropagation(); screenEl.classList.add("hidden"); main(); };
+}
+
+main();
+</script>
+</body>
+</html>
